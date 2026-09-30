@@ -36,10 +36,15 @@ internal class YoutubeiQuickJsWorker(
     private val diagnostics: (String) -> Unit,
 ) {
     private val applicationContext = context.applicationContext
+    // QuickJS runs on this thread's native stack and detects overflow only against maxStackSize.
+    // An Android thread gets about 1 MB of stack by default, less than that limit, so deep
+    // recursion (parsing the YouTube player script) ran past the real end of the stack and
+    // killed the process with SIGSEGV instead of failing with a JavaScript RangeError. The thread
+    // is given a stack well above the limit so an overflow is always caught by QuickJS.
     private val dispatcher =
         Executors
             .newSingleThreadExecutor { runnable ->
-                Thread(runnable, "ArchiveTune-Youtubei-$name").apply { isDaemon = true }
+                Thread(null, runnable, "ArchiveTune-Youtubei-$name", WORKER_THREAD_STACK_BYTES).apply { isDaemon = true }
             }.asCoroutineDispatcher()
     private val mutex = Mutex()
     private val secureRandom = SecureRandom()
@@ -251,7 +256,11 @@ internal class YoutubeiQuickJsWorker(
         const val BUNDLE_ASSET = "youtubei/youtubei.bundle.js"
         const val RUNTIME_POLYFILLS_ASSET = "youtubei/runtime-polyfills.js"
         const val JAVASCRIPT_MEMORY_LIMIT_BYTES = 256L * 1024L * 1024L
-        const val JAVASCRIPT_STACK_LIMIT_BYTES = 2L * 1024L * 1024L
+        const val JAVASCRIPT_STACK_LIMIT_BYTES = 8L * 1024L * 1024L
+
+        // Must stay well above JAVASCRIPT_STACK_LIMIT_BYTES: native frames below the JavaScript
+        // limit (bindings, JNI, the coroutine machinery) need room too. Only touched pages cost memory.
+        const val WORKER_THREAD_STACK_BYTES = 16L * 1024L * 1024L
         const val MAX_RANDOM_BYTES = 4096
     }
 }

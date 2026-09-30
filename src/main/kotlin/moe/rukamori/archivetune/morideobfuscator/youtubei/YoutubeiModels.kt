@@ -51,6 +51,8 @@ data class YoutubeiStreamRequest(
     val language: String = "en",
     val location: String = "US",
     val timezone: String = "UTC",
+    /** Skip the WEB_REMIX client, e.g. after googlevideo rejected one of its streams. */
+    val avoidMusicClient: Boolean = false,
 )
 
 data class YoutubeiResolvedStream(

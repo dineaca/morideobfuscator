@@ -212,6 +212,7 @@ class YoutubeiResolver(
             .put("language", language)
             .put("location", location)
             .put("timezone", timezone)
+            .put("avoidMusicClient", avoidMusicClient)
 
     private fun isSafeHeader(
         name: String,

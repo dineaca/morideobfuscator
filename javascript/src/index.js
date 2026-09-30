@@ -34,6 +34,15 @@ const SUPPORTED_AUDIO_MIME_TYPES = new Set([
 const ANONYMOUS_CLIENT = "VISIONOS";
 const AUTHENTICATED_CLIENT = "WEB_CREATOR";
 const AUTHENTICATED_CLIENT_VERSION = "1.20260708.06.00";
+// youtubei.js client key for WEB_REMIX (YouTube Music). It is the only client that exposes the
+// premium >160 kbps audio itags (141 AAC 256k, 774 Opus ~290k) to Premium accounts; WEB_CREATOR
+// caps at itag 251 (~146 kbps average).
+const AUTHENTICATED_MUSIC_CLIENT = "YTMUSIC";
+const PREMIUM_AUDIO_ITAGS = new Set([141, 774]);
+// googlevideo can answer WEB_REMIX stream URLs with HTTP 403 even though the player request
+// succeeded. After this many consecutive rejected WEB_REMIX streams the music client is skipped
+// for the rest of the session, so every later resolution goes straight to WEB_CREATOR.
+const MUSIC_CLIENT_REJECTION_LIMIT = 2;
 const CATALOG_DURATION_TOLERANCE_SECONDS = 2;
 const MAX_CATALOG_REPLACEMENT_CANDIDATES = 5;
 const AUTH_COOKIE_NAMES = ["SAPISID", "__Secure-3PAPISID", "__Secure-1PAPISID"];
@@ -102,6 +111,7 @@ let catalogSession;
 let catalogSessionIdentity;
 let stagedPlayerId;
 let stagedPlayerSource;
+let musicClientRejections = 0;
 
 function normalizedString(value) {
   const normalized = typeof value === "string" ? value.trim() : "";
@@ -173,6 +183,7 @@ async function getSession(request) {
   sessionIdentity = identity;
   stagedPlayerId = undefined;
   stagedPlayerSource = undefined;
+  musicClientRejections = 0;
   return session;
 }
 
@@ -615,8 +626,61 @@ async function resolveCatalogReplacement(youtube, request, sourceInfo) {
   );
 }
 
+function wantsMaximumQuality(request) {
+  return request.quality === "HIGHEST" ||
+    (request.quality === "AUTO" && !request.networkMetered);
+}
+
+function playbackOrigin(client) {
+  return client === AUTHENTICATED_MUSIC_CLIENT
+    ? "https://music.youtube.com"
+    : "https://www.youtube.com";
+}
+
+// WEB_REMIX is only worth using for the premium itags WEB_CREATOR cannot serve. A pin to a
+// standard itag means the track is already cached at that format, so WEB_CREATOR serves it too.
+function shouldTryMusicClient(request) {
+  if (request.avoidMusicClient === true) return false;
+  if (musicClientRejections >= MUSIC_CLIENT_REJECTION_LIMIT) return false;
+  const pinnedItag = Number(request.pinnedItag);
+  if (pinnedItag > 0) return PREMIUM_AUDIO_ITAGS.has(pinnedItag);
+  return wantsMaximumQuality(request);
+}
+
+// Requests the first two bytes of the stream with the headers playback will use. Only an HTTP
+// rejection counts as a failure: a network error says nothing about the client that produced the
+// URL, and the player will surface it anyway.
+async function isStreamServed(stream) {
+  const probeUrl = new URL(stream.url);
+  probeUrl.searchParams.set("range", "0-1");
+  try {
+    const response = await fetch(probeUrl.toString(), { method: "GET", headers: stream.headers });
+    return response.ok;
+  } catch {
+    return true;
+  }
+}
+
+async function resolveWithMusicClient(youtube, request) {
+  let value;
+  try {
+    value = await resolveWithClient(youtube, request, AUTHENTICATED_MUSIC_CLIENT);
+  } catch {
+    return undefined;
+  }
+  // A standard itag from WEB_REMIX gains nothing over WEB_CREATOR, whose streams are proven.
+  if (!PREMIUM_AUDIO_ITAGS.has(value.formatId)) return undefined;
+  if (!(await isStreamServed(value))) {
+    musicClientRejections += 1;
+    return undefined;
+  }
+  musicClientRejections = 0;
+  return value;
+}
+
 async function resolveWithClient(youtube, request, client, preparedInfo) {
-  const supportsGvsPoToken = client === AUTHENTICATED_CLIENT;
+  const supportsGvsPoToken = client === AUTHENTICATED_CLIENT ||
+    client === AUTHENTICATED_MUSIC_CLIENT;
   if (supportsGvsPoToken && !preparedInfo) await ensurePlayerMetadata(youtube);
   const info = preparedInfo ||
     await youtube.getBasicInfo(request.mediaId, {
@@ -672,10 +736,11 @@ async function resolveWithClient(youtube, request, client, preparedInfo) {
   const mimeType = mime.split(";", 1)[0];
   const codecs = /codecs="([^"]+)"/.exec(mime)?.[1] || "";
   const basicInfo = info.basic_info || {};
+  const origin = playbackOrigin(client);
   const headers = {
     Accept: "*/*",
-    Origin: "https://www.youtube.com",
-    Referer: "https://www.youtube.com/",
+    Origin: origin,
+    Referer: `${origin}/`,
   };
   const userAgent = playbackUserAgent(youtube, client);
   if (userAgent) headers["User-Agent"] = userAgent;
@@ -735,8 +800,15 @@ async function resolvePrepared(requestJson) {
     const authenticated = Boolean(normalizedString(request.cookie));
     const client = authenticated ? AUTHENTICATED_CLIENT : ANONYMOUS_CLIENT;
     let value;
+    // Resolve through WEB_REMIX first when the premium audio itags can matter: a logged-in
+    // listener asking for maximum quality, or a stream previously pinned to a premium itag that
+    // WEB_CREATOR can never serve again. The result is kept only when it is a premium itag that
+    // googlevideo actually serves; anything else falls back to the standard client below.
+    if (authenticated && shouldTryMusicClient(request)) {
+      value = await resolveWithMusicClient(session, request);
+    }
     try {
-      value = await resolveWithClient(session, request, client);
+      if (!value) value = await resolveWithClient(session, request, client);
     } catch (error) {
       if (failureKind(error) !== "UNAVAILABLE" || !error.videoInfo) throw error;
       value = await resolveCatalogReplacement(session, request, error.videoInfo);
@@ -765,5 +837,6 @@ globalThis.ArchiveTuneYoutubei = Object.freeze({
     catalogSessionIdentity = undefined;
     stagedPlayerId = undefined;
     stagedPlayerSource = undefined;
+    musicClientRejections = 0;
   },
 });
