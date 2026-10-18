@@ -511,7 +511,7 @@ function installWebPlatform() {
   });
   globalThis.self = globalThis;
   globalThis.window = globalThis;
-  globalThis.navigator = globalThis.navigator || { userAgent: "ArchiveTune/Android" };
+  globalThis.navigator = globalThis.navigator || { userAgent: "MaxTune/Android" };
   globalThis.performance = globalThis.performance || { now: () => Date.now() };
   globalThis.crypto = globalThis.crypto || {
     getRandomValues(array) {
