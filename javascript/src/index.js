@@ -43,6 +43,21 @@ const PREMIUM_AUDIO_ITAGS = new Set([141, 774]);
 // succeeded. After this many consecutive rejected WEB_REMIX streams the music client is skipped
 // for the rest of the session, so every later resolution goes straight to WEB_CREATOR.
 const MUSIC_CLIENT_REJECTION_LIMIT = 2;
+// Player identities tried, in order, once the primary client refuses a video (playability status),
+// returns no direct audio format, or yields a URL that cannot be deciphered. Music videos and user
+// uploads are served per client, so one client's refusal does not make the video unplayable. These
+// are requested through an anonymous session: they reject web cookie authentication, and none of
+// them needs a GVS PoToken for its stream URLs.
+const ANONYMOUS_FALLBACK_CLIENTS = ["ANDROID_VR", "VISIONOS", "TV", "WEB_EMBEDDED"];
+// Clients whose stream URLs are signed by the web player script, so the player request must carry
+// its signature timestamp.
+const PLAYER_SCRIPT_CLIENTS = new Set([
+  AUTHENTICATED_CLIENT,
+  AUTHENTICATED_MUSIC_CLIENT,
+  "TV",
+  "WEB_EMBEDDED",
+]);
+const CLIENT_FALLBACK_FAILURE_KINDS = new Set(["UNAVAILABLE", "NO_FORMAT", "DECIPHER"]);
 const CATALOG_DURATION_TOLERANCE_SECONDS = 2;
 const MAX_CATALOG_REPLACEMENT_CANDIDATES = 5;
 const AUTH_COOKIE_NAMES = ["SAPISID", "__Secure-3PAPISID", "__Secure-1PAPISID"];
@@ -109,6 +124,8 @@ let session;
 let sessionIdentity;
 let catalogSession;
 let catalogSessionIdentity;
+let anonymousSession;
+let anonymousSessionIdentity;
 let stagedPlayerId;
 let stagedPlayerSource;
 let musicClientRejections = 0;
@@ -212,6 +229,37 @@ async function getCatalogSession(request) {
   });
   catalogSessionIdentity = identity;
   return catalogSession;
+}
+
+function createAnonymousSessionIdentity(request) {
+  return JSON.stringify({
+    visitorData: request.visitorData,
+    language: request.language,
+    location: request.location,
+    timezone: request.timezone,
+  });
+}
+
+// Logged-out session for the fallback clients of a logged-in listener. Requests without a cookie
+// are never signed by the Android HTTP bridge, so these stay anonymous.
+async function getAnonymousSession(request) {
+  const identity = createAnonymousSessionIdentity(request);
+  if (anonymousSession && identity === anonymousSessionIdentity) return anonymousSession;
+  anonymousSession = await Innertube.create({
+    cache: new AndroidCache(),
+    client_type: ClientType.VISIONOS,
+    visitor_data: normalizedString(request.visitorData),
+    lang: normalizedString(request.language) || "en",
+    location: normalizedString(request.location) || "US",
+    timezone: normalizedString(request.timezone) || "UTC",
+    generate_session_locally: true,
+    retrieve_innertube_config: false,
+    retrieve_player: false,
+    enable_session_cache: false,
+    fetch,
+  });
+  anonymousSessionIdentity = identity;
+  return anonymousSession;
 }
 
 function bitrateOf(format) {
@@ -681,7 +729,7 @@ async function resolveWithMusicClient(youtube, request) {
 async function resolveWithClient(youtube, request, client, preparedInfo) {
   const supportsGvsPoToken = client === AUTHENTICATED_CLIENT ||
     client === AUTHENTICATED_MUSIC_CLIENT;
-  if (supportsGvsPoToken && !preparedInfo) await ensurePlayerMetadata(youtube);
+  if (PLAYER_SCRIPT_CLIENTS.has(client) && !preparedInfo) await ensurePlayerMetadata(youtube);
   const info = preparedInfo ||
     await youtube.getBasicInfo(request.mediaId, {
       client,
@@ -769,6 +817,52 @@ async function resolveWithClient(youtube, request, client, preparedInfo) {
   };
 }
 
+function fallbackClientsFor(request, primaryClient, authenticated) {
+  const clients = [];
+  // The music client serves music videos to logged-in listeners even when WEB_CREATOR does not.
+  if (authenticated && request.avoidMusicClient !== true) clients.push(AUTHENTICATED_MUSIC_CLIENT);
+  for (const client of ANONYMOUS_FALLBACK_CLIENTS) {
+    if (client !== primaryClient) clients.push(client);
+  }
+  return clients;
+}
+
+function isInterruption(error) {
+  return failureMessage(error, "").toLowerCase() === "interrupted";
+}
+
+// Called when the primary client could not resolve the video. A catalog replacement is tried first
+// for auto-generated tracks; then every fallback client in turn. If none of them yields a stream that
+// googlevideo serves, the primary failure is rethrown with the outcome of each client appended, so
+// the archived playback error shows what was attempted.
+async function recoverWithOtherClients(youtube, request, primaryClient, authenticated, error) {
+  const kind = failureKind(error);
+  if (kind === "UNAVAILABLE" && error.videoInfo) {
+    const replacement = await resolveCatalogReplacement(youtube, request, error.videoInfo);
+    if (replacement) return replacement;
+  }
+  if (!CLIENT_FALLBACK_FAILURE_KINDS.has(kind)) throw error;
+
+  const attempts = [`${primaryClient} ${kind}`];
+  for (const client of fallbackClientsFor(request, primaryClient, authenticated)) {
+    try {
+      const target = authenticated && client !== AUTHENTICATED_MUSIC_CLIENT
+        ? await getAnonymousSession(request)
+        : youtube;
+      const value = await resolveWithClient(target, request, client);
+      if (await isStreamServed(value)) return value;
+      attempts.push(`${client} stream rejected`);
+    } catch (fallbackError) {
+      if (isInterruption(fallbackError)) throw fallbackError;
+      attempts.push(`${client} ${failureKind(fallbackError)}`);
+    }
+  }
+  // Pin the kind before changing the message: the message heuristics must not reclassify it.
+  error.kind = kind;
+  error.message = `${failureMessage(error)} (clients tried: ${attempts.join(", ")})`;
+  throw error;
+}
+
 function parseRequest(requestJson) {
   const request = JSON.parse(requestJson);
   if (!/^[A-Za-z0-9_-]{6,32}$/.test(String(request.mediaId || ""))) {
@@ -810,9 +904,7 @@ async function resolvePrepared(requestJson) {
     try {
       if (!value) value = await resolveWithClient(session, request, client);
     } catch (error) {
-      if (failureKind(error) !== "UNAVAILABLE" || !error.videoInfo) throw error;
-      value = await resolveCatalogReplacement(session, request, error.videoInfo);
-      if (!value) throw error;
+      value = await recoverWithOtherClients(session, request, client, authenticated, error);
     }
     return JSON.stringify({ ok: true, value });
   } catch (error) {
@@ -835,6 +927,8 @@ globalThis.ArchiveTuneYoutubei = Object.freeze({
     sessionIdentity = undefined;
     catalogSession = undefined;
     catalogSessionIdentity = undefined;
+    anonymousSession = undefined;
+    anonymousSessionIdentity = undefined;
     stagedPlayerId = undefined;
     stagedPlayerSource = undefined;
     musicClientRejections = 0;
