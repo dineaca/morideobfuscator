@@ -57,7 +57,13 @@ const PLAYER_SCRIPT_CLIENTS = new Set([
   "TV",
   "WEB_EMBEDDED",
 ]);
-const CLIENT_FALLBACK_FAILURE_KINDS = new Set(["UNAVAILABLE", "NO_FORMAT", "DECIPHER"]);
+// STREAM_REJECTED: the primary client resolved a URL that googlevideo refused (see resolvePrepared).
+const CLIENT_FALLBACK_FAILURE_KINDS = new Set([
+  "UNAVAILABLE",
+  "NO_FORMAT",
+  "DECIPHER",
+  "STREAM_REJECTED",
+]);
 const CATALOG_DURATION_TOLERANCE_SECONDS = 2;
 const MAX_CATALOG_REPLACEMENT_CANDIDATES = 5;
 const AUTH_COOKIE_NAMES = ["SAPISID", "__Secure-3PAPISID", "__Secure-1PAPISID"];
@@ -72,6 +78,7 @@ const FAILURE_KINDS = new Set([
   "TIMEOUT",
   "INVALID_RESPONSE",
   "INTERNAL",
+  "STREAM_REJECTED",
 ]);
 
 installWebPlatform();
@@ -863,6 +870,32 @@ async function recoverWithOtherClients(youtube, request, primaryClient, authenti
   throw error;
 }
 
+// WEB_CREATOR URLs carry a GVS PoToken and a deciphered `n` parameter, and googlevideo refuses the
+// stream (HTTP 403) when either is not accepted even though the player request succeeded. Without
+// a probe that URL reached the player, failed, and was resolved to the same refused stream on retry.
+// Logged-out primaries are only probed when the app asks for it, so ordinary logged-out playback
+// does not pay for an extra request.
+function shouldProbePrimaryStream(request, authenticated) {
+  return authenticated || request.probePrimaryStream === true;
+}
+
+// Called when googlevideo refused the primary client's stream: every fallback client is tried in
+// turn, as for a primary that could not resolve the video at all. If none is served, the failure is
+// reported as the HTTP 403 it is, with the clients tried appended.
+async function recoverFromRejectedStream(youtube, request, client, authenticated) {
+  const rejected = new Error(`googlevideo rejected the ${client} stream`);
+  rejected.kind = "STREAM_REJECTED";
+  try {
+    return await recoverWithOtherClients(youtube, request, client, authenticated, rejected);
+  } catch (error) {
+    if (error === rejected) {
+      error.kind = "HTTP";
+      error.httpStatus = 403;
+    }
+    throw error;
+  }
+}
+
 function parseRequest(requestJson) {
   const request = JSON.parse(requestJson);
   if (!/^[A-Za-z0-9_-]{6,32}$/.test(String(request.mediaId || ""))) {
@@ -901,11 +934,23 @@ async function resolvePrepared(requestJson) {
     if (authenticated && shouldTryMusicClient(request)) {
       value = await resolveWithMusicClient(session, request);
     }
-    try {
-      if (!value) value = await resolveWithClient(session, request, client);
-    } catch (error) {
-      value = await recoverWithOtherClients(session, request, client, authenticated, error);
+    let primaryStreamRejected = false;
+    if (!value) {
+      let primaryFailure;
+      try {
+        value = await resolveWithClient(session, request, client);
+      } catch (error) {
+        primaryFailure = error;
+      }
+      if (primaryFailure) {
+        value = await recoverWithOtherClients(session, request, client, authenticated, primaryFailure);
+      } else if (shouldProbePrimaryStream(request, authenticated) && !(await isStreamServed(value))) {
+        primaryStreamRejected = true;
+        value = await recoverFromRejectedStream(session, request, client, authenticated);
+      }
     }
+    // Lets the app steer later resolutions away from a client whose streams are being refused.
+    if (primaryStreamRejected) value = { ...value, primaryStreamRejected: true };
     return JSON.stringify({ ok: true, value });
   } catch (error) {
     return JSON.stringify({

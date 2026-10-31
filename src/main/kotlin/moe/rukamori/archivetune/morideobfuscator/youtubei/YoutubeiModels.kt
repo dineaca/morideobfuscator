@@ -53,6 +53,11 @@ data class YoutubeiStreamRequest(
     val timezone: String = "UTC",
     /** Skip the WEB_REMIX client, e.g. after googlevideo rejected one of its streams. */
     val avoidMusicClient: Boolean = false,
+    /**
+     * Probe the primary client's stream before returning it and fall back to the other clients when
+     * googlevideo refuses it. Logged-in requests are always probed; this enables it for logged-out ones.
+     */
+    val probePrimaryStream: Boolean = false,
 )
 
 data class YoutubeiResolvedStream(
@@ -72,6 +77,8 @@ data class YoutubeiResolvedStream(
     val loudnessDb: Double?,
     val perceptualLoudnessDb: Double?,
     val playbackTrackingUrl: String?,
+    /** googlevideo refused the primary client's stream, so this one comes from a fallback client. */
+    val primaryStreamRejected: Boolean = false,
 )
 
 data class YoutubeiNetworkConfiguration(

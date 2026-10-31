@@ -193,6 +193,7 @@ class YoutubeiResolver(
             loudnessDb = value.optionalDouble("loudnessDb"),
             perceptualLoudnessDb = value.optionalDouble("perceptualLoudnessDb"),
             playbackTrackingUrl = value.optionalString("playbackTrackingUrl"),
+            primaryStreamRejected = value.optBoolean("primaryStreamRejected", false),
         )
     }
 
@@ -213,6 +214,7 @@ class YoutubeiResolver(
             .put("location", location)
             .put("timezone", timezone)
             .put("avoidMusicClient", avoidMusicClient)
+            .put("probePrimaryStream", probePrimaryStream)
 
     private fun isSafeHeader(
         name: String,
