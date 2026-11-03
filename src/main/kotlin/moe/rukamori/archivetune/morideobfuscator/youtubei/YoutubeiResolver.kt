@@ -215,6 +215,7 @@ class YoutubeiResolver(
             .put("timezone", timezone)
             .put("avoidMusicClient", avoidMusicClient)
             .put("probePrimaryStream", probePrimaryStream)
+            .put("skipFallbackClients", skipFallbackClients)
 
     private fun isSafeHeader(
         name: String,

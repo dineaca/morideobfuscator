@@ -46,8 +46,9 @@ const MUSIC_CLIENT_REJECTION_LIMIT = 2;
 // Player identities tried, in order, once the primary client refuses a video (playability status),
 // returns no direct audio format, or yields a URL that cannot be deciphered. Music videos and user
 // uploads are served per client, so one client's refusal does not make the video unplayable. These
-// are requested through an anonymous session: they reject web cookie authentication, and none of
-// them needs a GVS PoToken for its stream URLs.
+// are requested through an anonymous session: they reject web cookie authentication, so their
+// stream URLs carry no GVS PoToken. googlevideo may then serve only the first megabyte of them,
+// which is why each one is probed past that window (see isStreamServed) before it is returned.
 const ANONYMOUS_FALLBACK_CLIENTS = ["ANDROID_VR", "VISIONOS", "TV", "WEB_EMBEDDED"];
 // Clients whose stream URLs are signed by the web player script, so the player request must carry
 // its signature timestamp.
@@ -702,15 +703,32 @@ function shouldTryMusicClient(request) {
   return wantsMaximumQuality(request);
 }
 
-// Requests the first two bytes of the stream with the headers playback will use. Only an HTTP
-// rejection counts as a failure: a network error says nothing about the client that produced the
-// URL, and the player will surface it anyway.
+// googlevideo serves roughly the first megabyte of a stream whose GVS PoToken is missing or not
+// accepted, and answers HTTP 403 to every range that reaches past it. A probe of the first bytes
+// therefore passes for a stream that playback (which requests megabytes at once) cannot play.
+const STREAM_PROBE_DEEP_OFFSET = 1048576;
+
+function streamProbeRange(stream) {
+  const contentLength = Number(stream.contentLength || 0);
+  if (Number.isSafeInteger(contentLength) && contentLength >= 2) {
+    // The last two bytes: past the unauthenticated window whenever the stream is larger than it,
+    // and still a valid range when the whole stream fits inside it.
+    return `${contentLength - 2}-${contentLength - 1}`;
+  }
+  return `${STREAM_PROBE_DEEP_OFFSET}-${STREAM_PROBE_DEEP_OFFSET + 1}`;
+}
+
+// Requests two bytes beyond the unauthenticated window with the headers playback will use, so a
+// refused PoToken is caught here instead of by the player. Only an HTTP rejection counts as a
+// failure: a network error says nothing about the client that produced the URL, and the player
+// will surface it anyway. HTTP 416 means the stream is shorter than the probed offset, which can
+// only happen when its length is unknown, and is not a refusal.
 async function isStreamServed(stream) {
   const probeUrl = new URL(stream.url);
-  probeUrl.searchParams.set("range", "0-1");
+  probeUrl.searchParams.set("range", streamProbeRange(stream));
   try {
     const response = await fetch(probeUrl.toString(), { method: "GET", headers: stream.headers });
-    return response.ok;
+    return response.ok || response.status === 416;
   } catch {
     return true;
   }
@@ -849,6 +867,13 @@ async function recoverWithOtherClients(youtube, request, primaryClient, authenti
     if (replacement) return replacement;
   }
   if (!CLIENT_FALLBACK_FAILURE_KINDS.has(kind)) throw error;
+  // The app retries a refused stream with a fresh PO token after this chain already ran once. The
+  // fallback clients carry no PO token, so a fresh one cannot change their outcome: only the
+  // primary is retried, and its failure is returned as is.
+  if (request.skipFallbackClients === true) {
+    error.kind = kind;
+    throw error;
+  }
 
   const attempts = [`${primaryClient} ${kind}`];
   for (const client of fallbackClientsFor(request, primaryClient, authenticated)) {
@@ -871,8 +896,9 @@ async function recoverWithOtherClients(youtube, request, primaryClient, authenti
 }
 
 // WEB_CREATOR URLs carry a GVS PoToken and a deciphered `n` parameter, and googlevideo refuses the
-// stream (HTTP 403) when either is not accepted even though the player request succeeded. Without
-// a probe that URL reached the player, failed, and was resolved to the same refused stream on retry.
+// stream (HTTP 403) when either is not accepted even though the player request succeeded; a refused
+// PoToken only shows past the first megabyte, which is where the probe reads. Without a probe that
+// URL reached the player, failed, and was resolved to the same refused stream on retry.
 // Logged-out primaries are only probed when the app asks for it, so ordinary logged-out playback
 // does not pay for an extra request.
 function shouldProbePrimaryStream(request, authenticated) {

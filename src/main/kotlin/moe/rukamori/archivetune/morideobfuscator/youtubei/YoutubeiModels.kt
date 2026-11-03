@@ -58,6 +58,12 @@ data class YoutubeiStreamRequest(
      * googlevideo refuses it. Logged-in requests are always probed; this enables it for logged-out ones.
      */
     val probePrimaryStream: Boolean = false,
+    /**
+     * Do not try the fallback clients when the primary client fails or its stream is refused; the
+     * primary failure is returned as is. Used when retrying with a fresh PO token, which cannot
+     * change the outcome of the fallback clients (their streams carry no PO token).
+     */
+    val skipFallbackClients: Boolean = false,
 )
 
 data class YoutubeiResolvedStream(
